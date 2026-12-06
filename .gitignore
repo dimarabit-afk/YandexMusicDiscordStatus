@@ -1,0 +1,9 @@
+.venv/
+.build-venv/
+.ruff_cache/
+__pycache__/
+build/
+dist/
+*.spec
+app-icon.ico
+*.py[cod]

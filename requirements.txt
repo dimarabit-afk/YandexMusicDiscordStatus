@@ -1,0 +1,5 @@
+PySide6-Essentials>=6.8
+pypresence>=4.3
+requests>=2.31
+yandex-music[ynison]
+winrt-Windows.Media.Control>=3.2
