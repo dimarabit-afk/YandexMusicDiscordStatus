@@ -149,9 +149,13 @@ class Playback:
 
     @property
     def diagnostics(self) -> str:
-        ynison_paused = "unknown" if self.ynison_paused is None else str(self.ynison_paused)
+        ynison_paused = (
+            "unknown" if self.ynison_paused is None else str(self.ynison_paused)
+        )
         media_playing = (
-            "unknown" if self.windows_media_playing is None else str(self.windows_media_playing)
+            "unknown"
+            if self.windows_media_playing is None
+            else str(self.windows_media_playing)
         )
         return (
             f"Трек: {self.title} — {self.artist}\n"
@@ -183,6 +187,7 @@ class YandexWorker(QThread):
         self._last_cover_url: str | None = None
         self._last_artist_error: str | None = None
         self._playback_lock = threading.Lock()
+        self._api_lock = threading.Lock()
         self._latest_ynison_playback: Playback | None = None
         self._latest_playback: Playback | None = None
         self._windows_media_playing: bool | None = None
@@ -190,6 +195,9 @@ class YandexWorker(QThread):
         self._windows_media_duration_ms: int | None = None
         self._windows_media_title: str | None = None
         self._windows_media_artist: str | None = None
+        self._windows_media_cover_url: str | None = None
+        self._windows_cover_cache: dict[tuple[str, str], str] = {}
+        self._windows_cover_retry_after: dict[tuple[str, str], float] = {}
         self._has_emitted_playback = False
 
     def stop(self) -> None:
@@ -219,14 +227,22 @@ class YandexWorker(QThread):
                 self._last_artist_error,
             ) = self._load_track_metadata(track_id)
 
-        cover_url = normalize_cover_url(playable.cover_url_optional) or self._last_cover_url
+        cover_url = (
+            normalize_cover_url(playable.cover_url_optional) or self._last_cover_url
+        )
         status = self._client.state.player_state.status
         active_device = self._client.active_device
-        active_device_title = active_device.info.title if active_device is not None else None
-        active_device_can_play = (
-            active_device.capabilities.can_be_player if active_device is not None else None
+        active_device_title = (
+            active_device.info.title if active_device is not None else None
         )
-        status_version_ms = status.version.timestamp_ms if status.version is not None else 0
+        active_device_can_play = (
+            active_device.capabilities.can_be_player
+            if active_device is not None
+            else None
+        )
+        status_version_ms = (
+            status.version.timestamp_ms if status.version is not None else 0
+        )
         ynison_progress_ms = utils.get_current_progress_ms(status)
         playback = Playback(
             track_id=track_id,
@@ -260,13 +276,81 @@ class YandexWorker(QThread):
         title: str | None = None,
         artist: str | None = None,
     ) -> None:
+        cover_url = None
+        if title:
+            with self._playback_lock:
+                yandex_playback = self._latest_ynison_playback
+            if (
+                yandex_playback is None
+                or not self._matches_yandex_track(yandex_playback, title, artist)
+                or not yandex_playback.cover_url
+            ):
+                cover_url = self._load_windows_track_cover(title, artist)
         with self._playback_lock:
             self._windows_media_playing = playing
             self._windows_media_progress_ms = progress_ms
             self._windows_media_duration_ms = duration_ms
             self._windows_media_title = title
             self._windows_media_artist = artist
+            self._windows_media_cover_url = cover_url
         self._emit_current_playback()
+
+    @staticmethod
+    def _normalize_track_text(value: str) -> str:
+        return " ".join(value.casefold().split())
+
+    def _load_windows_track_cover(self, title: str, artist: str | None) -> str | None:
+        if self._api is None:
+            return None
+
+        normalized_title = self._normalize_track_text(title)
+        normalized_artist = self._normalize_track_text(artist or "")
+        cache_key = (normalized_title, normalized_artist)
+        with self._api_lock:
+            cached_cover = self._windows_cover_cache.get(cache_key)
+            if cached_cover is not None:
+                return cached_cover
+            if time.monotonic() < self._windows_cover_retry_after.get(cache_key, 0):
+                return None
+
+            query = " ".join(part for part in (title, artist or "") if part)
+            cover_url = None
+            try:
+                search = self._api.search(query, type_="track", nocorrect=True)
+            except (YandexMusicError, requests.RequestException) as error:
+                self.error_occurred.emit(f"Не удалось найти обложку трека: {error}")
+                self._windows_cover_retry_after[cache_key] = time.monotonic() + 30
+                return None
+
+            tracks = search.tracks.results if search and search.tracks else []
+            requested_artists = {
+                self._normalize_track_text(name)
+                for name in (artist or "").split(",")
+                if name.strip()
+            }
+            for track in tracks:
+                if self._normalize_track_text(track.title) != normalized_title:
+                    continue
+                track_artists = {
+                    self._normalize_track_text(item.name)
+                    for item in (track.artists or [])
+                    if item.name
+                }
+                if requested_artists and track_artists != requested_artists:
+                    continue
+                if track.cover_uri:
+                    cover_url = normalize_cover_url(
+                        track.get_cover_url(YANDEX_COVER_SIZE)
+                    )
+                    if cover_url:
+                        break
+
+            if cover_url:
+                self._windows_cover_cache[cache_key] = cover_url
+                self._windows_cover_retry_after.pop(cache_key, None)
+            else:
+                self._windows_cover_retry_after[cache_key] = time.monotonic() + 300
+            return cover_url
 
     @staticmethod
     def _windows_track_id(title: str, artist: str | None) -> str:
@@ -278,12 +362,15 @@ class YandexWorker(QThread):
         title: str | None,
         artist: str | None,
     ) -> bool:
-        if not title or title.casefold().strip() != playback.title.casefold().strip():
+        if not title or YandexWorker._normalize_track_text(
+            title
+        ) != YandexWorker._normalize_track_text(playback.title):
             return False
         return (
             not artist
             or not playback.artist
-            or artist.casefold().strip() == playback.artist.casefold().strip()
+            or YandexWorker._normalize_track_text(artist)
+            == YandexWorker._normalize_track_text(playback.artist)
         )
 
     def _emit_current_playback(self) -> None:
@@ -294,6 +381,7 @@ class YandexWorker(QThread):
             media_duration_ms = self._windows_media_duration_ms
             media_title = self._windows_media_title
             media_artist = self._windows_media_artist
+            media_cover_url = self._windows_media_cover_url
 
             if yandex_playback is None and not media_title:
                 playback = None
@@ -302,7 +390,7 @@ class YandexWorker(QThread):
                     track_id=self._windows_track_id(media_title, media_artist),
                     title=media_title,
                     artist=media_artist or "",
-                    cover_url=None,
+                    cover_url=media_cover_url,
                     artist_error=None,
                     progress_ms=media_progress_ms or 0,
                     duration_ms=media_duration_ms or 0,
@@ -334,9 +422,9 @@ class YandexWorker(QThread):
                     title=media_title or yandex_playback.title,
                     artist=media_artist or yandex_playback.artist,
                     cover_url=(
-                        yandex_playback.cover_url
+                        yandex_playback.cover_url or media_cover_url
                         if matches_yandex or not media_title
-                        else None
+                        else media_cover_url
                     ),
                     progress_ms=(
                         media_progress_ms
@@ -388,21 +476,29 @@ class YandexWorker(QThread):
                     (
                         session
                         for session in manager.get_sessions()
-                        if session.source_app_user_model_id.casefold() == YANDEX_MUSIC_APP_ID
+                        if session.source_app_user_model_id.casefold()
+                        == YANDEX_MUSIC_APP_ID
                     ),
                     None,
                 )
                 if yandex_session != current_session:
-                    if current_session is not None and media_properties_token is not None:
-                        current_session.remove_media_properties_changed(media_properties_token)
+                    if (
+                        current_session is not None
+                        and media_properties_token is not None
+                    ):
+                        current_session.remove_media_properties_changed(
+                            media_properties_token
+                        )
                     current_session = yandex_session
                     media_properties_token = None
                     title = None
                     artist = None
                     media_properties_changed.clear()
                     if current_session is not None:
-                        media_properties_token = current_session.add_media_properties_changed(
-                            on_media_properties_changed
+                        media_properties_token = (
+                            current_session.add_media_properties_changed(
+                                on_media_properties_changed
+                            )
                         )
                         media_properties_changed.set()
 
@@ -411,9 +507,19 @@ class YandexWorker(QThread):
                 else:
                     if media_properties_changed.is_set():
                         media_properties_changed.clear()
-                        properties = await current_session.try_get_media_properties_async()
-                        title = properties.title.strip() or None if properties is not None else None
-                        artist = properties.artist.strip() or None if properties is not None else None
+                        properties = (
+                            await current_session.try_get_media_properties_async()
+                        )
+                        title = (
+                            properties.title.strip() or None
+                            if properties is not None
+                            else None
+                        )
+                        artist = (
+                            properties.artist.strip() or None
+                            if properties is not None
+                            else None
+                        )
 
                     media_playing = (
                         current_session.get_playback_info().playback_status
@@ -422,11 +528,17 @@ class YandexWorker(QThread):
                     timeline = current_session.get_timeline_properties()
                     progress_ms = max(
                         0,
-                        int((timeline.position - timeline.start_time).total_seconds() * 1000),
+                        int(
+                            (timeline.position - timeline.start_time).total_seconds()
+                            * 1000
+                        ),
                     )
                     duration_ms = max(
                         0,
-                        int((timeline.end_time - timeline.start_time).total_seconds() * 1000),
+                        int(
+                            (timeline.end_time - timeline.start_time).total_seconds()
+                            * 1000
+                        ),
                     )
                     if duration_ms > 0:
                         progress_ms = min(progress_ms, duration_ms)
@@ -456,13 +568,16 @@ class YandexWorker(QThread):
         if self._api is None:
             return "", None, None
         try:
-            tracks = self._api.tracks([track_id])
+            with self._api_lock:
+                tracks = self._api.tracks([track_id])
         except (YandexMusicError, requests.RequestException) as error:
             return "", None, str(error)
         if not tracks:
             return "", None, None
         track = tracks[0]
-        artists = ", ".join(artist.name for artist in (track.artists or []) if artist.name)
+        artists = ", ".join(
+            artist.name for artist in (track.artists or []) if artist.name
+        )
         cover_url = normalize_cover_url(
             track.get_cover_url(YANDEX_COVER_SIZE) if track.cover_uri else None
         )
@@ -487,7 +602,9 @@ class YandexWorker(QThread):
             self._client = YnisonClient(token, device_title="Discord Rich Presence")
             self._client.on_state(self._on_state)
             self._client.on_error(
-                lambda error: self.error_occurred.emit(f"Связь с Яндекс Музыкой: {error}")
+                lambda error: self.error_occurred.emit(
+                    f"Связь с Яндекс Музыкой: {error}"
+                )
             )
             if self._stop_requested.is_set():
                 return
@@ -498,7 +615,12 @@ class YandexWorker(QThread):
             )
             media_monitor.start()
             self._client.connect()
-        except (YandexMusicError, YnisonError, requests.RequestException, OSError) as error:
+        except (
+            YandexMusicError,
+            YnisonError,
+            requests.RequestException,
+            OSError,
+        ) as error:
             if not self._stop_requested.is_set():
                 self.error_occurred.emit(str(error))
         finally:
@@ -524,7 +646,9 @@ class MainWindow(QMainWindow):
         self._has_error = False
         self._exit_requested = False
 
-        self.status_label = QLabel("Нажмите «Запустить» для подключения к Яндекс Музыке.")
+        self.status_label = QLabel(
+            "Нажмите «Запустить» для подключения к Яндекс Музыке."
+        )
         self.copy_diagnostics_button = QPushButton("Скопировать диагностику Ynison")
         self.copy_diagnostics_button.clicked.connect(self.copy_diagnostics)
         self.copy_diagnostics_button.hide()
@@ -579,7 +703,11 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.auth_code_widget)
         layout.addLayout(buttons)
         layout.addWidget(self.autostart_checkbox)
-        layout.addWidget(QLabel("Discord Rich Presence будет показывать название, исполнителя и обложку трека."))
+        layout.addWidget(
+            QLabel(
+                "Discord Rich Presence будет показывать название, исполнителя и обложку трека."
+            )
+        )
 
         container = QWidget()
         container.setLayout(layout)
@@ -728,7 +856,9 @@ class MainWindow(QMainWindow):
             self.clear_presence()
             return
 
-        track_text = playback.title + (f" — {playback.artist}" if playback.artist else "")
+        track_text = playback.title + (
+            f" — {playback.artist}" if playback.artist else ""
+        )
         pause_source = (
             "Windows Media Session"
             if playback.windows_media_playing is not None
@@ -813,7 +943,9 @@ class MainWindow(QMainWindow):
             try:
                 self.rpc.clear()
             except (PyPresenceException, OSError) as error:
-                self.status_label.setText(f"Не удалось очистить статус Discord: {error}")
+                self.status_label.setText(
+                    f"Не удалось очистить статус Discord: {error}"
+                )
 
     def stop(self) -> None:
         self._stopping = True
@@ -828,7 +960,9 @@ class MainWindow(QMainWindow):
             try:
                 self.rpc.close()
             except (PyPresenceException, OSError) as error:
-                self.status_label.setText(f"Не удалось отключить Discord Rich Presence: {error}")
+                self.status_label.setText(
+                    f"Не удалось отключить Discord Rich Presence: {error}"
+                )
         self.rpc = None
         self.playback = None
         self.copy_diagnostics_button.hide()
