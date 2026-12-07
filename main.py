@@ -908,6 +908,11 @@ class MainWindow(QMainWindow):
 
         details = playback.title[:128]
         state = playback.artist[:128] if playback.artist else "Яндекс Музыка"
+        activity_name = (
+            f"{playback.artist} — {playback.title}"
+            if playback.artist
+            else playback.title
+        )[:128]
         timestamps: dict[str, int | None] = {"start": None, "end": None}
         if not playback.paused and playback.duration_ms > 0:
             now = int(time.time())
@@ -921,6 +926,7 @@ class MainWindow(QMainWindow):
                 activity_type=ActivityType.LISTENING,
                 details=details,
                 state=state,
+                name=activity_name,
                 large_image=playback.cover_url,
                 large_text="Яндекс Музыка",
                 **timestamps,
